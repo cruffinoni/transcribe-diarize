@@ -26,5 +26,25 @@ dependencies = [
 [project.scripts]
 asr-mps = "asr_cli.cli:main"
 
+[project.optional-dependencies]
+# MOSS-Transcribe-Diarize backend (--backend moss).
+# NOTE: MOSS requires transformers>=5.0.0 + torch>=2.8 and runs custom
+# trust_remote_code modules at load. These conflict with the 4.x-era stack used
+# by the Whisper/pyannote path, so install MOSS in a SEPARATE Python 3.12 venv
+# (e.g. `uv venv --python 3.12 .venv-moss` then install this extra there).
+# The asr-mps CLI imports MOSS lazily, so the default install never needs it.
+moss = [
+  "moss-transcribe-diarize @ git+https://github.com/OpenMOSS/MOSS-Transcribe-Diarize.git",
+  "transformers>=5.0.0,<6.0.0",
+  "torch>=2.8",
+  "torchaudio>=2.8",
+  "requests>=2.28",
+]
+
+[tool.hatch.metadata]
+# Required because the [moss] extra references MOSS via a direct git URL
+# (moss-transcribe-diarize is not published on PyPI).
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["asr_cli"]

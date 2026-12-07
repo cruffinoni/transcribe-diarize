@@ -137,6 +137,8 @@ def run_diarization(pipeline: Any, wav_path: Path, diar_kwargs: Dict):
     diar_kwargs = diar_kwargs or {}
     logging.info("Running diarization with kwargs: %s", diar_kwargs)
     try:
-        return pipeline(str(wav_path), **diar_kwargs)
+        result = pipeline(str(wav_path), **diar_kwargs)
     except Exception as exc:
         fatal(f"Diarization failed: {exc}")
+    # pyannote >= 4 wraps the Annotation in a DiarizeOutput dataclass.
+    return getattr(result, "speaker_diarization", result)

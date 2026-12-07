@@ -65,3 +65,25 @@ def apply_speaker_mapping(segments: List[Dict], mapping: Dict[str, str]) -> None
         old = seg["speaker"]
         if old in mapping:
             seg["speaker"] = mapping[old]
+
+
+def attach_speakers_to_segments(whisper_segments, diarization_result) -> List[Dict]:
+    """
+    Attach the dominant speaker label to each Whisper segment by overlapping it
+    with the diarization result.
+    """
+    enriched = []
+    for seg in whisper_segments:
+        start = float(seg["start"])
+        end = float(seg["end"])
+        speaker_label = best_speaker(diarization_result, start, end)
+        enriched.append(
+            {
+                "id": seg.get("id"),
+                "start": start,
+                "end": end,
+                "text": (seg.get("text") or "").strip(),
+                "speaker": speaker_label,
+            }
+        )
+    return enriched

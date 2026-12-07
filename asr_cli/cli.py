@@ -9,7 +9,9 @@ from typing import Dict, List, Optional, Set, Tuple
 import click
 from dotenv import load_dotenv
 
-from . import audio, diarization, export, speakers, whisper_infer
+from . import audio, backends, diarization, export, speakers, whisper_infer
+from .backends.base import _build_diar_kwargs
+from .backends.moss_backend import export_moss_cache
 from .utils import fatal, format_duration, setup_logging, step_status
 
 
@@ -28,36 +30,6 @@ def parse_formats(fmt: str) -> Set[str]:
 
 def _duration_from_segments(segments: List[Dict]) -> float:
     return float(segments[-1]["end"]) if segments else 0.0
-
-
-def _build_diar_kwargs(
-    num_speakers: Optional[int],
-    min_speakers: Optional[int],
-    max_speakers: Optional[int],
-) -> Dict:
-    if num_speakers is not None:
-        if min_speakers is not None or max_speakers is not None:
-            fatal("Use either --num-speakers or min/max, not both.")
-        if num_speakers < 1:
-            fatal("--num-speakers must be >= 1.")
-        return {"num_speakers": int(num_speakers)}
-
-    kwargs: Dict = {}
-    if min_speakers is not None:
-        if min_speakers < 1:
-            fatal("--min-speakers must be >= 1.")
-        kwargs["min_speakers"] = int(min_speakers)
-    if max_speakers is not None:
-        if max_speakers < 1:
-            fatal("--max-speakers must be >= 1.")
-        kwargs["max_speakers"] = int(max_speakers)
-    if (
-        "min_speakers" in kwargs
-        and "max_speakers" in kwargs
-        and kwargs["min_speakers"] > kwargs["max_speakers"]
-    ):
-        fatal("--min-speakers cannot be greater than --max-speakers.")
-    return kwargs
 
 
 def _resolve_hf_token(token: Optional[str]) -> Optional[str]:
@@ -89,24 +61,6 @@ def _resolve_cache_dir(cache_root: Optional[Path], model: str, fingerprint: str)
     return target
 
 
-def _attach_speakers_to_segments(whisper_segments, diarization_result) -> List[Dict]:
-    enriched = []
-    for seg in whisper_segments:
-        start = float(seg["start"])
-        end = float(seg["end"])
-        speaker_label = speakers.best_speaker(diarization_result, start, end)
-        enriched.append(
-            {
-                "id": seg.get("id"),
-                "start": start,
-                "end": end,
-                "text": (seg.get("text") or "").strip(),
-                "speaker": speaker_label,
-            }
-        )
-    return enriched
-
-
 def _export_outputs(
     enriched_segments: List[Dict],
     diarization_result,
@@ -118,10 +72,12 @@ def _export_outputs(
     speaker_labels = speakers.collect_speakers(enriched_segments) if enriched_segments else []
 
     if "rttm" in formats:
-        if diarization_result is None:
-            logging.warning("Skipping RTTM export; diarization result not provided.")
-        else:
+        if diarization_result is not None:
             export.export_rttm(diarization_result, out_dir / f"{base_name}.rttm")
+        elif enriched_segments:
+            export.export_rttm_from_segments(enriched_segments, base_name, out_dir / f"{base_name}.rttm")
+        else:
+            logging.warning("Skipping RTTM export; no diarization result or segments.")
     if "srt" in formats:
         export.export_srt(enriched_segments, out_dir / f"{base_name}.srt")
     if "txt" in formats:
@@ -256,6 +212,49 @@ def cli() -> None:
     help="Prompt to rename speakers after diarization.",
 )
 @click.option(
+    "--backend",
+    "backend_name",
+    type=click.Choice(["whisper", "moss"], case_sensitive=False),
+    default="whisper",
+    show_default=True,
+    help="ASR backend. 'whisper' = Whisper + pyannote (default). "
+    "'moss' = MOSS-Transcribe-Diarize (joint ASR+diarization; requires a separate venv).",
+)
+@click.option(
+    "--moss-endpoint",
+    type=str,
+    default=None,
+    help="MOSS OpenAI-compatible endpoint URL (MOSS backend only). "
+    "If omitted, MOSS runs locally.",
+)
+@click.option(
+    "--moss-chunk-seconds",
+    type=float,
+    default=None,
+    help="MOSS only: split audio longer than this into overlapping windows "
+    "(default 1200s). MOSS emits an early EOS on long single-pass audio, so "
+    "chunking recovers the truncated tail. Set 0 to disable chunking.",
+)
+@click.option(
+    "--moss-chunk-overlap",
+    type=float,
+    default=30.0,
+    show_default=True,
+    help="MOSS only: seconds of overlap between audio chunks (used to reconcile "
+    "speaker labels and avoid cutting words at boundaries).",
+)
+@click.option(
+    "--moss-speakers",
+    type=int,
+    default=None,
+    help="MOSS only: enforce exactly N speakers. The count is applied acoustically "
+    "over MOSS's transcription (MOSS over-segments on code-switching audio, and a "
+    "prompt constraint would break its output format). Uses pyannote diarization "
+    "when an HF token with gated access is set, otherwise falls back to the "
+    "token-free WavLM speaker-embedding clustering. The original MOSS label is "
+    "kept per segment in 'moss_speaker'.",
+)
+@click.option(
     "--log-level",
     default="INFO",
     show_default=True,
@@ -282,10 +281,15 @@ def full(
     cache_enable: bool,
     cache_dir: Optional[Path],
     interactive_speakers: bool,
+    backend_name: str,
+    moss_endpoint: Optional[str],
+    moss_chunk_seconds: Optional[float],
+    moss_chunk_overlap: Optional[float],
+    moss_speakers: Optional[int],
     log_level: str,
     debug: bool,
 ) -> None:
-    """Run the full pipeline: extract audio -> Whisper -> diarization -> exports."""
+    """Run the full pipeline: extract audio -> transcribe + diarize -> exports."""
     setup_logging(log_level)
     hf_token = _resolve_hf_token(hf_token)
     try:
@@ -304,6 +308,11 @@ def full(
             cache_enable or cache_dir is not None,
             cache_dir,
             interactive_speakers,
+            backend_name,
+            moss_endpoint,
+            moss_chunk_seconds,
+            moss_chunk_overlap,
+            moss_speakers,
         )
     except SystemExit:
         raise
@@ -328,6 +337,11 @@ def _run_full_pipeline(
     cache_enable: bool,
     cache_root: Optional[Path],
     interactive_speakers: bool,
+    backend_name: str = "whisper",
+    moss_endpoint: Optional[str] = None,
+    moss_chunk_seconds: Optional[float] = None,
+    moss_chunk_overlap: Optional[float] = None,
+    moss_speakers: Optional[int] = None,
 ) -> None:
     in_path = input_path.expanduser().resolve()
     if not in_path.exists():
@@ -343,86 +357,127 @@ def _run_full_pipeline(
         "hf_token": hf_token,
         "interactive_speakers": interactive_speakers,
     }
-
-    whisper_dev = whisper_infer.resolve_device(whisper_device)
-    diar_dev = diarization.resolve_device(diar_device)
     base_name = in_path.stem
+
+    backend = backends.get_backend(backend_name)
+    opts = backends.RunOptions(
+        model=model,
+        num_speakers=num_speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        language=language,
+        hf_token=hf_token,
+        interactive_speakers=interactive_speakers,
+        whisper_device=whisper_device,
+        diar_device=diar_device,
+        moss_endpoint=moss_endpoint,
+        moss_chunk_seconds=moss_chunk_seconds,
+        moss_chunk_overlap=moss_chunk_overlap,
+        moss_speakers=moss_speakers,
+    )
 
     with tempfile.TemporaryDirectory() as tmpd:
         wav_path = Path(tmpd) / "audio_16k.wav"
         with step_status("Extracting audio (ffmpeg)"):
             audio.extract_wav(in_path, wav_path)
 
-        with step_status(f"Loading Whisper model '{model}' on {whisper_dev}", spinner=False):
-            w_model = whisper_infer.load_whisper(model, whisper_dev)
-        audio_seconds = audio.wav_duration_seconds(wav_path)
-        eta_seconds = whisper_infer.estimate_transcription_seconds(model, whisper_dev, audio_seconds)
-        if eta_seconds is not None:
-            logging.info(
-                "Estimated Whisper time: ~%s (audio %s, model %s on %s)",
-                format_duration(eta_seconds),
-                format_duration(audio_seconds),
-                model,
-                whisper_dev,
-            )
-        with step_status("Running Whisper transcription", spinner=False):
-            wres = whisper_infer.run_whisper(w_model, wav_path, language)
-        w_segments = wres.get("segments", [])
-        duration = _duration_from_segments(w_segments)
-        fingerprint = whisper_infer.fingerprint_file(wav_path)
+        with step_status(f"Running {backend.name} pipeline"):
+            result = backend.run(wav_path, opts)
 
-        with step_status("Loading diarization pipeline", spinner=False):
-            pipeline = diarization.load_pyannote(hf_token)
-        with step_status(f"Moving diarization pipeline to {diar_dev}"):
-            diarization.send_pipeline_to_device(pipeline, diar_dev)
-        with step_status("Running diarization"):
-            diar = diarization.run_diarization(pipeline, wav_path, diar_kwargs)
+        _write_cache(
+            backend_name,
+            result,
+            wav_path,
+            out_dir,
+            cache_enable,
+            cache_root,
+            base_name,
+            in_path,
+            model,
+            whisper_device,
+            language,
+            diar_meta,
+        )
 
+    enriched = result.segments
+    if interactive_speakers and enriched:
+        mapping = speakers.interactive_speaker_naming(enriched)
+        speakers.apply_speaker_mapping(enriched, mapping)
+
+    duration = _duration_from_segments(enriched)
+    metadata = {
+        **result.metadata,
+        "input_file": str(in_path),
+        "duration": duration,
+    }
+    _export_outputs(enriched, result.diarization, formats, out_dir, base_name, metadata)
+    logging.info("Done. Outputs written to %s", out_dir)
+
+
+def _write_cache(
+    backend_name: str,
+    result: "backends.BackendResult",
+    wav_path: Path,
+    out_dir: Path,
+    cache_enable: bool,
+    cache_root: Optional[Path],
+    base_name: str,
+    in_path: Path,
+    model: str,
+    whisper_device: str,
+    language: Optional[str],
+    diar_meta: Dict,
+) -> None:
+    """Persist backend output to the output dir and (optionally) the cache root."""
+    if backend_name == "whisper":
+        whisper_dev = whisper_infer.resolve_device(whisper_device)
         whisper_infer.export_whisper_cache(
-            wres,
+            result.raw,
             wav_path,
             out_dir,
             base_name,
             model,
-            whisper_dev,
+            str(whisper_dev),
             language,
             source_path=in_path,
             extra_metadata=diar_meta,
         )
         if cache_enable or cache_root is not None:
-            cache_dir = _resolve_cache_dir(cache_root, model, fingerprint)
+            cache_dir = _resolve_cache_dir(cache_root, model, result.audio_fingerprint)
             whisper_infer.export_whisper_cache(
-                wres,
+                result.raw,
                 wav_path,
                 cache_dir,
                 base_name,
                 model,
-                whisper_dev,
+                str(whisper_dev),
                 language,
                 source_path=in_path,
                 extra_metadata=diar_meta,
             )
-
-    enriched = _attach_speakers_to_segments(w_segments, diar)
-    if interactive_speakers and enriched:
-        mapping = speakers.interactive_speaker_naming(enriched)
-        speakers.apply_speaker_mapping(enriched, mapping)
-
-    metadata = {
-        "whisper_model": model,
-        "whisper_device": str(whisper_dev),
-        "diarization_model": "pyannote/speaker-diarization-3.1",
-        "diar_device": str(diar_dev),
-        "num_speakers_param": diar_meta["num_speakers_param"],
-        "min_speakers_param": diar_meta["min_speakers_param"],
-        "max_speakers_param": diar_meta["max_speakers_param"],
-        "interactive_speakers": interactive_speakers,
-        "language": language,
-        "input_file": str(in_path),
-        "duration": duration,
-    }
-    _export_outputs(enriched, diar, formats, out_dir, base_name, metadata)
-    logging.info("Done. Outputs written to %s", out_dir)
+    else:
+        export_moss_cache(
+            result.segments,
+            wav_path,
+            out_dir,
+            base_name,
+            model,
+            result.audio_fingerprint,
+            source_path=in_path,
+            extra_metadata=diar_meta,
+        )
+        if cache_enable or cache_root is not None:
+            cache_dir = _resolve_cache_dir(cache_root, model, result.audio_fingerprint)
+            export_moss_cache(
+                result.segments,
+                wav_path,
+                cache_dir,
+                base_name,
+                model,
+                result.audio_fingerprint,
+                source_path=in_path,
+                extra_metadata=diar_meta,
+            )
 
 
 @cli.command()
@@ -704,7 +759,7 @@ def _run_diarization_only(
 
     w_segments = wres.get("segments", [])
     duration = _duration_from_segments(w_segments)
-    enriched = _attach_speakers_to_segments(w_segments, diar)
+    enriched = speakers.attach_speakers_to_segments(w_segments, diar)
     if interactive_speakers and enriched:
         mapping = speakers.interactive_speaker_naming(enriched)
         speakers.apply_speaker_mapping(enriched, mapping)
@@ -830,6 +885,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     # Best-effort warning if pyannote cannot be imported; keep CLI usable for
     # Whisper-only commands/help even on hosts with incompatible torchaudio.
     diarization.probe_pyannote_available()
+    backends.probe_moss_available()
     load_dotenv(override=False)
     cli.main(args=argv, prog_name="asr-mps")
 
